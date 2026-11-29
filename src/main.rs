@@ -3,11 +3,13 @@
 //! 两条命令共用同一条“获取 → 当天过滤 → 排序”流水线：
 //!
 //! - 默认（无子命令）：按文本或 `--json` 输出列表，**不需要**任何 OpenCode 配置；
-//! - `brief`：把当天新闻交给 AI 生成一份中文简报，失败时回退为原始列表。
+//! - `brief`：把当天新闻交给 AI（默认官方 OpenCode Go 端点）生成一份中文简报，
+//!   失败时回退为原始列表。
 //!
 //! 本文件只做“编排”：参数解析、环境读取、调用库函数、决定退出码。
 //! 网络传输在 `fetch` / `opencode`，领域校验在 `brief`，渲染在 `render`。
 
+use std::future::Future;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -32,6 +34,26 @@ const EXIT_OK: u8 = 0;
 const EXIT_FAILURE: u8 = 1;
 /// 用法或配置错误：在任何网络请求之前结束。
 const EXIT_USAGE: u8 = 2;
+
+/// 等待 AI 响应时的提示间隔：规约固定 5 秒，不开放为配置项。
+const AI_WAIT_FEEDBACK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 写一行阶段提示到标准错误并立即刷新。
+///
+/// 进度不是业务结果：写入或刷新失败时直接忽略，不改变退出码、回退和输出内容。
+fn report_progress(err: &mut impl Write, line: impl std::fmt::Display) {
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// 把 AI 超时写成提示里的秒数；不足 1 秒时保留一位小数，避免显示“0 秒”。
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{} 秒", timeout.as_secs())
+    } else {
+        format!("{:.1} 秒", timeout.as_secs_f64())
+    }
+}
 
 /// 抓取 IT之家与 Hacker News 当天的新闻。
 #[derive(Debug, Parser)]
@@ -60,6 +82,10 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// 用 OpenCode 生成当天中文简报（需要 OPENCODE_API_KEY 与 OPENCODE_MODEL）
+    ///
+    /// 默认端点：https://opencode.ai/zen/go/v1（请求发往 /chat/completions）。
+    /// 旧的按量推理入口可显式设置 OPENCODE_BASE_URL=https://opencode.ai/inference，
+    /// 此时沿用 /openai/v1/chat/completions。
     Brief,
 }
 
@@ -202,6 +228,8 @@ async fn run_brief_with_timeout(
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
+    // 阶段一：抓取。提示只走 `brief` 路径，默认列表与 `--json` 不受影响。
+    report_progress(err, "正在抓取当天新闻");
     let items = match collect_today_items(sources, now, err).await {
         Ok(items) => items,
         Err(code) => return code,
@@ -227,9 +255,13 @@ async fn run_brief_with_timeout(
         );
     }
 
-    match generate_brief(config, &input, ai_timeout).await {
+    match generate_brief(config, &input, ai_timeout, err).await {
         Ok(brief) => match input.render(&brief, out).and_then(|()| out.flush()) {
-            Ok(()) => EXIT_OK,
+            Ok(()) => {
+                // 只有标准输出真的写并刷新成功才宣告完成；写出或 flush 失败走下面的分支。
+                report_progress(err, "简报已生成并写出");
+                EXIT_OK
+            }
             Err(error) => {
                 let _ = writeln!(err, "写出简报失败：{error}");
                 EXIT_FAILURE
@@ -256,7 +288,7 @@ async fn run_brief_with_timeout(
     }
 }
 
-/// 一次 AI 简报尝试：构建提示词 → 请求 → 校验结构 → 复核敏感值。
+/// 一次 AI 简报尝试：构建提示词 → 请求（带等待反馈）→ 校验结构 → 复核敏感值。
 ///
 /// 四类失败（提示词、传输、校验、凭据回显）对调用方是同一件事，所以统一收敛成
 /// `String` 原因，而不是让 `main` 去区分 `BriefError` / `OpenCodeError`。
@@ -264,6 +296,7 @@ async fn generate_brief(
     config: &OpenCodeConfig,
     input: &BriefInput,
     ai_timeout: Duration,
+    err: &mut impl Write,
 ) -> Result<Brief, String> {
     let prompt = input
         .build_user_prompt()
@@ -273,9 +306,23 @@ async fn generate_brief(
     // 新闻抓取仍使用 `fetch::build_client`，那套行为不受影响。
     let client = build_ai_client().map_err(|_| "创建 AI HTTP 客户端失败".to_string())?;
 
-    let content = request_brief_with_timeout(&client, config, SYSTEM_PROMPT, &prompt, ai_timeout)
+    // 提示放在“即将发出请求”之前：提示词或客户端构造失败时不该说正在请求 AI。
+    report_progress(
+        err,
+        format!(
+            "正在请求 AI 生成简报（AI 超时 {}）",
+            describe_timeout(ai_timeout)
+        ),
+    );
+
+    // 只创建一次请求 future：等待提示与它竞争，不 spawn 后台任务，失败也不重发。
+    let request = request_brief_with_timeout(&client, config, SYSTEM_PROMPT, &prompt, ai_timeout);
+    let content = await_ai_response(request, err)
         .await
         .map_err(|error| error.to_string())?;
+
+    // 只有拿到可校验正文才报“校验中”；失败与超时都走不到这里。
+    report_progress(err, "已收到 AI 响应，正在校验简报");
 
     let brief = input
         .parse_response(&content)
@@ -290,6 +337,37 @@ async fn generate_brief(
     }
 
     Ok(brief)
+}
+
+/// 等待同一次 AI 请求 future，同时每 5 秒向标准错误报告已等待时间。
+///
+/// 三条不可退让的约束：
+///
+/// 1. future 只创建一次并在原地 `pin` 住，不 spawn 后台任务、不重发请求；
+/// 2. `biased` 的 `select!` 轮流检查同一个 future，请求与计时同时就绪时先交回请求结果；
+/// 3. 等待提示用本地单调时钟的**实际**经过时间，请求返回后计时逻辑随 future 一起结束。
+async fn await_ai_response<F, T>(request: F, err: &mut impl Write) -> T
+where
+    F: Future<Output = T>,
+{
+    let mut request = std::pin::pin!(request);
+    let start = tokio::time::Instant::now();
+    let mut reported = Duration::ZERO;
+
+    loop {
+        tokio::select! {
+            // `biased` 让请求分支先被轮询：请求与计时同时就绪时先交出请求结果，
+            // 绝不补打一条已经过时的等待提示。
+            biased;
+            output = &mut request => return output,
+            () = tokio::time::sleep_until(start + reported + AI_WAIT_FEEDBACK_INTERVAL) => {
+                // 用单调时钟的**实际**经过时间，任务被延迟唤醒时也不假装只过了 5 秒；
+                // 下一个提示点按实际时间顺延，因此错过的计时点被跳过而不成批补打。
+                reported = start.elapsed();
+                report_progress(err, format!("已等待 AI 响应 {} 秒，仍在等待", reported.as_secs()));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +486,20 @@ mod tests {
             .len()
     }
 
+    /// 断言若干片段按给定顺序出现在文本里；缺任何片段或顺序颠倒都直接失败。
+    ///
+    /// 阶段提示的价值就在顺序：用户要靠“抓取 → 请求 → 收到响应 → 完成”判断卡在哪一步，
+    /// 所以不能只断言“都出现过”。
+    fn assert_in_order(haystack: &str, needles: &[&str]) {
+        let mut cursor = 0;
+        for needle in needles {
+            let Some(found) = haystack[cursor..].find(needle) else {
+                panic!("缺少片段 {needle:?} 或顺序颠倒：{haystack}");
+            };
+            cursor += found + needle.len();
+        }
+    }
+
     #[tokio::test]
     async fn brief_success_outputs_validated_brief() {
         let news = MockServer::start().await;
@@ -442,6 +534,64 @@ mod tests {
             "缺少本地链接：{text}"
         );
         assert_eq!(ai_request_count(&ai).await, 1, "一次 brief 只请求一次");
+
+        // 阶段提示按序进入标准错误：抓取 → 请求（含超时秒数）→ 收到响应 → 完成。
+        let stderr = String::from_utf8(err).expect("UTF-8");
+        assert_in_order(
+            &stderr,
+            &[
+                "正在抓取当天新闻",
+                "正在请求 AI 生成简报（AI 超时 60 秒）",
+                "已收到 AI 响应，正在校验简报",
+                "简报已生成并写出",
+            ],
+        );
+        // 5 秒内成功不得出现等待提示；标准输出只放简报，一行进度都不能混进去。
+        assert!(!stderr.contains("已等待"), "快速成功不报等待：{stderr}");
+        for leaked in ["正在抓取", "已等待", "已收到 AI 响应", "简报已生成"] {
+            assert!(
+                !text.contains(leaked),
+                "标准输出不得包含进度 {leaked}：{text}"
+            );
+        }
+    }
+
+    /// 显式把 API 根地址写成以 `/v1` 结尾（官方 Go 的写法）时，线上实际请求路径必须
+    /// 只追加 `/chat/completions`；由于目标是自定义主机，也不得携带 Go 会话头。
+    #[tokio::test]
+    async fn brief_appends_only_chat_completions_for_v1_root() {
+        let news = MockServer::start().await;
+        let sources = single_news_source(&news, ITHOME_XML).await;
+
+        let ai = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(chat_completion_response(VALID_BRIEF))
+            .mount(&ai)
+            .await;
+
+        let base = format!("{}/v1", ai.uri());
+        let config =
+            OpenCodeConfig::new(TEST_KEY, TEST_MODEL, Some(base.as_str())).expect("配置有效");
+
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let code = run_brief(&sources, &config, now(), &mut out, &mut err).await;
+
+        assert_eq!(code, 0);
+        assert!(
+            String::from_utf8(out)
+                .expect("UTF-8")
+                .contains("开源模型进展"),
+            "以 /v1 结尾的根地址应能生成简报"
+        );
+        let requests = ai.received_requests().await.expect("mock 记录了请求");
+        assert_eq!(requests.len(), 1, "一次 brief 只请求一次");
+        assert_eq!(requests[0].url.path(), "/v1/chat/completions");
+        assert!(
+            requests[0].headers.get("x-opencode-session").is_none(),
+            "自定义端点不得携带 Go 会话头"
+        );
     }
 
     #[tokio::test]
@@ -468,7 +618,28 @@ mod tests {
 
         assert_eq!(code, 0);
         assert_eq!(String::from_utf8(out).expect("UTF-8"), "当天没有新闻\n");
+        let stderr = String::from_utf8(err).expect("UTF-8");
+        assert!(
+            stderr.contains("正在抓取当天新闻"),
+            "应报告抓取阶段：{stderr}"
+        );
+        assert_no_ai_stage_hints(&stderr);
         assert_eq!(ai_request_count(&ai).await, 0, "没有新闻时不得请求 AI");
+    }
+
+    /// 未发起 AI 请求的路径（配置无效、无新闻、全部源失败）必须一条 AI 提示都不输出。
+    fn assert_no_ai_stage_hints(stderr: &str) {
+        for absent in [
+            "正在请求 AI",
+            "已等待",
+            "已收到 AI 响应",
+            "简报已生成并写出",
+        ] {
+            assert!(
+                !stderr.contains(absent),
+                "未发起请求时不得出现 {absent}：{stderr}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -536,6 +707,12 @@ mod tests {
         assert_eq!(code, 1, "全部源失败应以 1 退出");
         assert!(out.is_empty(), "全部源失败时标准输出应为空");
         let stderr = String::from_utf8(err).expect("UTF-8");
+        assert!(
+            stderr.contains("正在抓取当天新闻"),
+            "应报告抓取阶段：{stderr}"
+        );
+        // 根本没开始请求 AI：请求、等待、校验、完成四类提示都不能出现。
+        assert_no_ai_stage_hints(&stderr);
         assert!(
             stderr.contains("IT之家") && stderr.contains("500"),
             "{stderr}"
@@ -607,6 +784,159 @@ mod tests {
         )]
     }
 
+    /// 可复制、可随意读取的 writer：记录写入内容与 flush 次数。
+    ///
+    /// 等待提示的验收点不是“最后看得到”，而是“请求还没结束时就已落到标准错误并且刷新过”，
+    /// 所以测试必须能在 future 仍挂起时从外部读到同一份输出。
+    #[derive(Clone, Default)]
+    struct SharedSink(Arc<std::sync::Mutex<SinkState>>);
+
+    #[derive(Default)]
+    struct SinkState {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl SharedSink {
+        fn text(&self) -> String {
+            let state = self.0.lock().expect("锁未中毒");
+            String::from_utf8(state.bytes.clone()).expect("UTF-8")
+        }
+
+        fn flushes(&self) -> usize {
+            self.0.lock().expect("锁未中毒").flushes
+        }
+    }
+
+    impl Write for SharedSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("锁未中毒")
+                .bytes
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.lock().expect("锁未中毒").flushes += 1;
+            Ok(())
+        }
+    }
+
+    /// 在虚拟时钟下轮询一次：受控的“请求”仍未完成，等待逻辑必须继续挂起。
+    ///
+    /// 用 `timeout` 而不是手写 `poll_fn`：`start_paused` 下它的 1ms 定时器会被
+    /// 自动推进，从而只把 future 抽一次而不真的等。
+    async fn assert_still_pending<F: Future + Unpin>(future: &mut F) {
+        let polled = tokio::time::timeout(Duration::from_millis(1), future).await;
+        assert!(polled.is_err(), "受控请求未完成时不应结束等待逻辑");
+    }
+
+    /// 5 秒、10 秒各提示一次：证据是提示出现时请求仍在挂起，且已调用过 flush。
+    #[tokio::test(start_paused = true)]
+    async fn wait_feedback_reports_5s_and_10s_while_request_pending() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let sink = SharedSink::default();
+        let mut writer = sink.clone();
+        let mut progress = Box::pin(await_ai_response(rx, &mut writer));
+
+        // 未到 5 秒：既没有提示，也没有 flush。
+        assert_still_pending(&mut progress).await;
+        assert_eq!(sink.text(), "", "未到 5 秒不应提示");
+        assert_eq!(sink.flushes(), 0, "未到 5 秒不应 flush 进度");
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_still_pending(&mut progress).await;
+        assert_eq!(sink.text(), "", "4 秒时仍不应提示");
+
+        // 5 秒：请求还没结束，但提示已经可读并且刷过了。
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_still_pending(&mut progress).await;
+        assert!(
+            sink.text().contains("已等待 AI 响应 5 秒"),
+            "5 秒应提示：{}",
+            sink.text()
+        );
+        assert!(sink.flushes() >= 1, "等待提示必须立即刷新");
+
+        // 10 秒：第二个提示。
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_still_pending(&mut progress).await;
+        assert!(
+            sink.text().contains("已等待 AI 响应 10 秒"),
+            "10 秒应提示：{}",
+            sink.text()
+        );
+
+        // 请求返回：等待逻辑立即结束，此后不再补发。
+        tx.send(Ok("正文".to_string())).expect("接收端仍在");
+        let content = progress.await.expect("接收端仍在").expect("模型正文");
+        assert_eq!(content, "正文");
+        let text = sink.text();
+        assert_eq!(
+            text.matches("已等待 AI 响应").count(),
+            2,
+            "只应提示 5 秒与 10 秒两次：{text}"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(sink.text(), text, "请求结束后不得再提示");
+    }
+
+    /// 一次跳过多个计时点时只报一次实际等待秒数，不把错过的 5/10 秒成批补打。
+    #[tokio::test(start_paused = true)]
+    async fn wait_feedback_skips_missed_ticks_without_burst() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let sink = SharedSink::default();
+        let mut writer = sink.clone();
+        let mut progress = Box::pin(await_ai_response(rx, &mut writer));
+
+        assert_still_pending(&mut progress).await;
+        tokio::time::advance(Duration::from_secs(12)).await;
+        assert_still_pending(&mut progress).await;
+
+        let text = sink.text();
+        assert_eq!(
+            text.matches("已等待 AI 响应").count(),
+            1,
+            "错过的时间点不得成批补打：{text}"
+        );
+        assert!(
+            text.contains("已等待 AI 响应 12 秒"),
+            "应报告实际经过的秒数：{text}"
+        );
+
+        // 下一个提示点按实际经过时间顺延 5 秒（17 秒），而不是回到 15 秒。
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_still_pending(&mut progress).await;
+        assert!(
+            sink.text().contains("已等待 AI 响应 17 秒"),
+            "应按实际等待顺延：{}",
+            sink.text()
+        );
+
+        drop(tx);
+        assert!(progress.await.is_err(), "发送端关闭应得到错误而不是挂起");
+    }
+
+    /// 请求结果与计时点同时就绪时，请求优先：不得补打一条已经过时的等待提示。
+    #[tokio::test(start_paused = true)]
+    async fn wait_feedback_yields_to_completed_request() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+        let sink = SharedSink::default();
+        let mut writer = sink.clone();
+        let mut progress = Box::pin(await_ai_response(rx, &mut writer));
+
+        assert_still_pending(&mut progress).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tx.send(Ok("正文".to_string())).expect("接收端仍在");
+
+        let content = progress.await.expect("接收端仍在").expect("模型正文");
+        assert_eq!(content, "正文");
+        assert_eq!(sink.text(), "", "请求已就绪时不得补打等待提示");
+        assert_eq!(sink.flushes(), 0, "没有提示就不应 flush 进度");
+    }
+
     #[tokio::test]
     async fn brief_ai_429_falls_back_to_original_list() {
         let news = MockServer::start().await;
@@ -627,6 +957,16 @@ mod tests {
             "缺少回退提示：{stderr}"
         );
         assert!(stderr.contains("429"), "应保留状态码：{stderr}");
+        // 请求失败时既没收到可校验正文，也没有成功写出简报：两条“前进”提示都不许出现。
+        assert!(
+            !stderr.contains("已收到 AI 响应"),
+            "请求失败不得报告已收到响应：{stderr}"
+        );
+        assert!(
+            !stderr.contains("简报已生成并写出"),
+            "失败不得报告完成：{stderr}"
+        );
+        assert!(!stderr.contains("已等待"), "失败不得补打等待提示：{stderr}");
 
         let text = String::from_utf8(out).expect("UTF-8");
         assert!(
@@ -667,6 +1007,12 @@ mod tests {
         assert!(stderr.contains("AI 简报生成失败"), "{stderr}");
         assert!(stderr.contains("回退为原始新闻列表"), "{stderr}");
         assert!(stderr.contains("超时"), "应说明是超时：{stderr}");
+        // 100ms 超时在第一次等待提示（5 秒）之前就结束：不得补打等待，也不得报完成。
+        assert!(!stderr.contains("已等待"), "超时不得补打等待提示：{stderr}");
+        assert!(
+            !stderr.contains("已收到 AI 响应") && !stderr.contains("简报已生成并写出"),
+            "超时不得报收到响应或完成：{stderr}"
+        );
         assert!(
             String::from_utf8(out)
                 .expect("UTF-8")
@@ -696,6 +1042,16 @@ mod tests {
         let stderr = String::from_utf8(err).expect("UTF-8");
         assert!(stderr.contains("AI 简报生成失败"), "{stderr}");
         assert!(stderr.contains("回退为原始新闻列表"), "{stderr}");
+        // 拿到了正文但校验失败：允许报“收到响应”，不得报完成。
+        assert!(
+            stderr.contains("已收到 AI 响应"),
+            "校验前应报告已收到响应：{stderr}"
+        );
+        assert!(
+            !stderr.contains("简报已生成并写出"),
+            "校验失败不得报告完成：{stderr}"
+        );
+        assert!(!stderr.contains("已等待"), "快速失败不报等待：{stderr}");
         assert!(String::from_utf8(out)
             .expect("UTF-8")
             .contains("https://www.ithome.com/1/031/466.htm"));
@@ -733,11 +1089,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn brief_fallback_above_50_contains_all_items() {
+    async fn brief_ai_400_falls_back_to_all_items_even_above_50() {
         let news = MockServer::start().await;
         let sources = single_news_source(&news, &many_items_feed(51)).await;
         let ai = MockServer::start().await;
-        mount_ai_status(&ai, 500).await;
+        mount_ai_status(&ai, 400).await;
 
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
@@ -751,10 +1107,22 @@ mod tests {
             "回退列表必须是完整当天列表，不受 AI 输入 50 条上限影响"
         );
         let stderr = String::from_utf8(err).expect("UTF-8");
-        assert!(
-            stderr.contains("仅使用最新 50 条"),
-            "超过 50 条时应在标准错误提示截断：{stderr}"
+        // 阶段顺序：抓取 → 截取提示 → 请求 AI；失败时不得报收到响应或完成。
+        assert_in_order(
+            &stderr,
+            &[
+                "正在抓取当天新闻",
+                "仅使用最新 50 条",
+                "正在请求 AI 生成简报",
+                "AI 简报生成失败",
+            ],
         );
+        assert!(
+            !stderr.contains("已收到 AI 响应") && !stderr.contains("简报已生成并写出"),
+            "400 时不得报收到响应或完成：{stderr}"
+        );
+        assert!(stderr.contains("400"), "应只显示上游状态码：{stderr}");
+        assert!(!stderr.contains("upstream boom"), "不得回显上游正文");
         assert!(stderr.contains("回退为原始新闻列表"), "{stderr}");
         assert_eq!(ai_request_count(&ai).await, 1);
     }
@@ -818,6 +1186,11 @@ mod tests {
         assert!(
             stderr.contains("简报"),
             "标准错误应说明是简报写出失败：{stderr}"
+        );
+        // stdout flush 未成功就不得宣告完成，否则用户会误以为拿到了简报。
+        assert!(
+            !stderr.contains("简报已生成并写出"),
+            "flush 失败不得报告完成：{stderr}"
         );
     }
 

@@ -91,7 +91,7 @@ async fn sends_expected_chat_completion_request() {
     let body: serde_json::Value = serde_json::from_slice(&request.body).expect("请求体是 JSON");
     assert_eq!(body["model"], TEST_MODEL);
     assert_eq!(body["max_tokens"], OPENCODE_MAX_TOKENS);
-    assert_eq!(body["max_tokens"], 1200);
+    assert_eq!(body["max_tokens"], 4096);
     assert_eq!(body["stream"], false);
     assert_eq!(body["messages"][0]["role"], "system");
     assert_eq!(body["messages"][0]["content"], SYSTEM_PROMPT);
@@ -434,9 +434,16 @@ async fn malformed_json_error_does_not_echo_upstream_content() {
 /// 网关凭据信息；只能用受控的中文分类描述发生了什么。
 #[tokio::test]
 async fn transport_error_does_not_echo_request_url() {
-    // 127.0.0.1:1 上几乎不会有服务监听，连接会被拒绝，不会真的发出请求。
-    let config = OpenCodeConfig::new(TEST_KEY, TEST_MODEL, Some("http://127.0.0.1:1/mock-base"))
-        .expect("配置有效");
+    // 绑定系统分配的回环端口但不监听：稳定触发连接拒绝，不依赖固定端口的环境策略。
+    let socket = tokio::net::TcpSocket::new_v4().expect("创建本地 TCP socket");
+    socket
+        .bind("127.0.0.1:0".parse().expect("有效的回环地址"))
+        .expect("绑定本地端口");
+    let base = format!(
+        "http://{}/mock-base",
+        socket.local_addr().expect("本地地址")
+    );
+    let config = OpenCodeConfig::new(TEST_KEY, TEST_MODEL, Some(&base)).expect("配置有效");
     let client = build_ai_client().expect("客户端创建成功");
     let err = request_brief_with_timeout(
         &client,
@@ -447,6 +454,7 @@ async fn transport_error_does_not_echo_request_url() {
     )
     .await
     .expect_err("连接被拒绝应失败");
+    drop(socket);
 
     assert!(
         matches!(err, OpenCodeError::Http { .. }),
@@ -501,5 +509,39 @@ async fn does_not_follow_redirects() {
         requests[0].url.path(),
         "/openai/v1/chat/completions",
         "只应请求兼容路径本身"
+    );
+}
+
+/// 显式把 API 根地址写成以 `/v1` 结尾时（官方 Go 的写法），兼容路径只追加
+/// `/chat/completions`：线上的实际路径由 wiremock 记录的真实请求验证。
+#[tokio::test]
+async fn sends_v1_root_request_to_chat_completions() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(json_response(chat_completion_body(&serde_json::json!(
+            "{}"
+        ))))
+        .mount(&server)
+        .await;
+
+    let base = format!("{}/v1", server.uri());
+    let config = OpenCodeConfig::new(TEST_KEY, TEST_MODEL, Some(base.as_str())).expect("配置有效");
+    let client = build_ai_client().expect("客户端创建成功");
+    request_brief(&client, &config, SYSTEM_PROMPT, USER_PROMPT)
+        .await
+        .expect("以 /v1 结尾的根地址应成功");
+
+    let request = single_request(&server).await;
+    assert_eq!(request.url.path(), "/v1/chat/completions");
+    // 自定义端点不是官方 Go 端点，因此不得携带会话标识。
+    assert!(
+        request.headers.get("x-opencode-session").is_none(),
+        "非官方端点不得携带 x-opencode-session"
+    );
+    assert_eq!(
+        request.headers.get("authorization").map(|v| v.as_bytes()),
+        Some(format!("Bearer {TEST_KEY}").as_bytes()),
+        "认证头仍然只发给配置的端点"
     );
 }

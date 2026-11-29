@@ -14,7 +14,10 @@
 //! 主要职责（只做“配置与 HTTP”，不懂新闻领域）：
 //!
 //! - 校验运行时配置：`OPENCODE_API_KEY`、`OPENCODE_MODEL` 必填，`OPENCODE_BASE_URL`
-//!   缺省时回落到 OpenCode 的兼容端点；配置错误必须在任何网络请求之前暴露。
+//!   缺省时回落到官方 OpenCode Go 的 API 根 [`DEFAULT_BASE_URL`]；配置错误必须在任何
+//!   网络请求之前暴露。
+//! - 按 Base URL 是否停在 `/v1` 选择兼容路径，并仅对精确匹配官方 Go 端点的请求
+//!   附加每次新生成的 `x-opencode-session`（服务端要求的会话路由标识）。
 //! - 定义 OpenAI Chat Completions 兼容的请求/响应数据结构（DTO），并完成一次
 //!   非流式调用的编解码、认证头、超时与输出 token 上限。
 //!
@@ -36,11 +39,15 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-/// 未配置 `OPENCODE_BASE_URL` 时使用的 OpenCode 兼容服务地址。
+/// 官方 OpenCode Go 的 API 根地址：`brief` 的默认端点。
 ///
-/// 该端点按量计费、面向 OpenAI Chat Completions 兼容调用；不内置默认模型，
-/// 避免隐藏模型选择和相关费用。
-pub const DEFAULT_BASE_URL: &str = "https://opencode.ai/inference";
+/// Go 的 Chat Completions 地址形如 `<本地址>/chat/completions`，与旧的按量推理入口
+/// `https://opencode.ai/inference` 不是同一套路由，因此路径拼接规则不同（见
+/// [`OpenCodeConfig::new`]）。仍不内置默认模型，避免隐藏模型选择和相关费用。
+pub const OFFICIAL_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
+
+/// 未配置 `OPENCODE_BASE_URL` 时使用的默认 API 根地址（即官方 OpenCode Go）。
+pub const DEFAULT_BASE_URL: &str = OFFICIAL_GO_BASE_URL;
 
 /// 一次简报请求的生产总超时时长（秒）。
 pub const OPENCODE_TIMEOUT_SECS: u64 = 60;
@@ -49,10 +56,30 @@ pub const OPENCODE_TIMEOUT_SECS: u64 = 60;
 pub const OPENCODE_TIMEOUT: Duration = Duration::from_secs(OPENCODE_TIMEOUT_SECS);
 
 /// 单次简报请求的输出 token 上限，限制响应长度与费用。
-pub const OPENCODE_MAX_TOKENS: u32 = 1200;
+///
+/// 该值是上限而非固定用量：过小的话，推理模型的思考过程会耗尽预算，导致没有任何可见正文。
+pub const OPENCODE_MAX_TOKENS: u32 = 4096;
 
-/// Chat Completions 兼容路径，实际请求地址为 `<base-url>` + 本路径。
-pub const CHAT_COMPLETIONS_PATH: &str = "/openai/v1/chat/completions";
+/// 以 `/v1` 结尾的 API 根地址只需追加的路径（官方 Go 的写法）。
+pub const GO_CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
+
+/// 非 `/v1` 结尾的旧路径前缀使用的兼容路径（例如 `https://opencode.ai/inference`）。
+pub const LEGACY_CHAT_COMPLETIONS_PATH: &str = "/openai/v1/chat/completions";
+
+/// 官方 Go 端点的确切路径：会话标识只在“协议 + 主机 + 端口 + 路径”全部匹配时携带。
+const OFFICIAL_GO_ENDPOINT_PATH: &str = "/zen/go/v1/chat/completions";
+
+/// 官方 Go 端点的主机名（精确匹配，不做子串或后缀匹配）。
+const OFFICIAL_GO_HOST: &str = "opencode.ai";
+
+/// HTTPS 默认端口：只有它才算“官方 Go 端点”（`:8443` 之类的显式端口一律不算）。
+const OFFICIAL_GO_HTTPS_PORT: u16 = 443;
+
+/// 发往官方 Go 端点时携带的会话标识请求头。
+///
+/// 它是服务端要求的**路由标识**，不是认证凭证；只在官方 Go 端点上附加，
+/// 不得扩展到用户自定义的网关。
+pub const SESSION_HEADER: &str = "x-opencode-session";
 
 /// `Debug` 输出中替换 API Key 的占位符。
 ///
@@ -65,7 +92,8 @@ pub const REDACTED_API_KEY: &str = "REDACTED";
 ///
 /// - `api_key`：必填，只用于 `Authorization` 请求头，私有字段且不实现 `Debug` 透传；
 /// - `model`：必填，请求体内使用的模型 ID（不内置默认值）；
-/// - `endpoint`：由 Base URL 派生的完整请求地址，已通过 `reqwest::Url` 校验。
+/// - `endpoint`：由 Base URL 派生的完整请求地址，已通过 `reqwest::Url` 校验；
+///   以 `/v1` 结尾的根地址只追加 `/chat/completions`，其它前缀沿用旧的兼容路径。
 #[derive(Clone)]
 pub struct OpenCodeConfig {
     // API Key 只在发送请求时读取，因此不提供公开访问器：少一个出口就少一条泄露路径。
@@ -177,13 +205,19 @@ impl OpenCodeConfig {
             ));
         }
 
-        // 先去掉尾部 `/` 再拼路径：`Url::join` 会把最后一段当成可替换的文件名，
-        // 例如 `https://host/inference` join `openai/...` 会丢掉 `inference`。
-        let endpoint = format!(
-            "{}{}",
-            parsed.as_str().trim_end_matches('/'),
-            CHAT_COMPLETIONS_PATH
-        );
+        // 尾随 `/` 先去掉：`Url::join` 会把最后一段当成可替换的文件名，而字符串拼接
+        // 也不会自动补分隔符。路径规则取决于根地址是否已经停在版本段 `v1` 上：
+        //
+        // - 是（如官方 Go 的 `https://opencode.ai/zen/go/v1`）：只追加 `/chat/completions`；
+        // - 否（如旧的 `https://opencode.ai/inference`、自建网关）：沿用旧拼接，
+        //   保持既有按量入口与自定义前缀可用。
+        let base = parsed.as_str().trim_end_matches('/');
+        let path = if has_v1_final_segment(parsed.path()) {
+            GO_CHAT_COMPLETIONS_PATH
+        } else {
+            LEGACY_CHAT_COMPLETIONS_PATH
+        };
+        let endpoint = format!("{base}{path}");
         let endpoint = reqwest::Url::parse(&endpoint).map_err(|err| {
             OpenCodeError::config(format!("OPENCODE_BASE_URL 无法构成请求地址（{err}）"))
         })?;
@@ -223,6 +257,47 @@ impl OpenCodeConfig {
     pub fn mentions_api_key(&self, text: &str) -> bool {
         !self.api_key.is_empty() && text.contains(&self.api_key)
     }
+}
+
+/// 判断 URL 路径的**最后一个非空路径段**是否为 `v1`。
+///
+/// 只看整段是否等于 `v1`，不做子串或前缀匹配：`/zen/go/v2`、`/zen/go/v1/extra`
+/// 与 `/gateway` 都属于“非 `/v1` 根”，必须走旧的 `/openai/v1/chat/completions` 拼接。
+/// 尾随斜杠不改变语义，因此先 `trim_end_matches('/')`。
+fn has_v1_final_segment(path: &str) -> bool {
+    path.trim_end_matches('/').rsplit('/').next() == Some("v1")
+}
+
+/// 判断一个完整请求地址是否**精确等于**官方 Go 的 Chat Completions 端点。
+///
+/// 四项同时匹配才算：HTTPS、主机 `opencode.ai`、HTTPS 默认端口、确切路径。
+/// 这样相似主机（`opencode.ai.invalid`）、明文 HTTP、非默认端口（`:8443`）与
+/// 其他路径都不会误得会话标识，用户自定义的网关也永远不会收到该请求头。
+fn is_official_go_endpoint(endpoint: &reqwest::Url) -> bool {
+    endpoint.scheme() == "https"
+        && endpoint.host_str() == Some(OFFICIAL_GO_HOST)
+        && endpoint.port_or_known_default() == Some(OFFICIAL_GO_HTTPS_PORT)
+        && endpoint.path() == OFFICIAL_GO_ENDPOINT_PATH
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+}
+
+/// 为**一次**简报请求生成一个不透明的会话标识。
+///
+/// 它只是服务端要求的会话路由标识，不是认证令牌，因此不需要密码学强度，也刻意不引入
+/// 随机数或 UUID 依赖；同时它必须与用户、密钥和新闻内容无关，也不能被当成凭据：
+/// 这里只拼接进程 ID、系统时钟纳秒数和进程内自增计数（三者都是无意义的数字）。
+fn new_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // 进程内计数保证同一次运行里的多次简报也不会重复（时钟精度不足时尤其重要）。
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("brief-{}-{nanos:x}-{sequence:x}", std::process::id())
 }
 
 /// 原始地址是否以显式 `http://` 或 `https://` 开头，返回分隔符之后的字节下标。
@@ -355,39 +430,11 @@ pub async fn request_brief_with_timeout(
     user_prompt: &str,
     timeout: Duration,
 ) -> Result<String, OpenCodeError> {
-    let payload = ChatRequest {
-        model: &config.model,
-        messages: [
-            ChatRequestMessage {
-                role: "system",
-                content: system_prompt,
-            },
-            ChatRequestMessage {
-                role: "user",
-                content: user_prompt,
-            },
-        ],
-        max_tokens: OPENCODE_MAX_TOKENS,
-        stream: false,
-    };
-    let body = serde_json::to_vec(&payload).map_err(|err| OpenCodeError::Protocol {
-        reason: format!("请求体序列化失败（{err}）"),
-    })?;
-
-    let request = client
-        .post(config.endpoint.clone())
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::ACCEPT, "application/json")
-        // Bearer 认证头只在此处出现：不打印、不写日志、不进错误文本。
-        .bearer_auth(&config.api_key)
-        // 请求级 timeout 覆盖“发送请求 + 读完响应体”两个阶段，
-        // 因此下面 `bytes().await` 超时不会被误判成普通 HTTP 错误。
-        .timeout(timeout)
-        .body(body);
+    let request = build_chat_request(client, config, system_prompt, user_prompt, timeout)?;
 
     // `.await` 让出执行权等待网络 I/O，不阻塞运行时线程。
-    let response = request
-        .send()
+    let response = client
+        .execute(request)
         .await
         .map_err(|err| classify_transport_error(&err, timeout))?;
 
@@ -431,6 +478,59 @@ pub async fn request_brief_with_timeout(
         .ok_or_else(|| OpenCodeError::Protocol {
             reason: "首个 choice 的 content 不是字符串".to_string(),
         })
+}
+
+/// 构造唯一一次 Chat Completions 请求，但不发送。
+///
+/// 单独抽出来是为了让测试能检查**真正要发出去的** `reqwest::Request`（地址、认证头、
+/// 会话头、请求体），而不必伪造官方 HTTPS 网络，也不必为了测试在生产代码里加一个
+/// 可改写官方主机名的入口。
+fn build_chat_request(
+    client: &reqwest::Client,
+    config: &OpenCodeConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    timeout: Duration,
+) -> Result<reqwest::Request, OpenCodeError> {
+    let payload = ChatRequest {
+        model: &config.model,
+        messages: [
+            ChatRequestMessage {
+                role: "system",
+                content: system_prompt,
+            },
+            ChatRequestMessage {
+                role: "user",
+                content: user_prompt,
+            },
+        ],
+        max_tokens: OPENCODE_MAX_TOKENS,
+        stream: false,
+    };
+    let body = serde_json::to_vec(&payload).map_err(|err| OpenCodeError::Protocol {
+        reason: format!("请求体序列化失败（{err}）"),
+    })?;
+
+    let mut builder = client
+        .post(config.endpoint.clone())
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        // Bearer 认证头只在此处出现：不打印、不写日志、不进错误文本。
+        .bearer_auth(&config.api_key)
+        // 请求级 timeout 覆盖“发送请求 + 读完响应体”两个阶段，
+        // 因此下面 `bytes().await` 超时不会被误判成普通 HTTP 错误。
+        .timeout(timeout)
+        .body(body);
+
+    // 会话标识每次请求新生成，且只在精确匹配官方 Go 端点时附加；
+    // 用户自定义的网关或旧推理入口永远不会收到这个请求头。
+    if is_official_go_endpoint(&config.endpoint) {
+        builder = builder.header(SESSION_HEADER, new_session_id());
+    }
+
+    builder
+        .build()
+        .map_err(|err| classify_transport_error(&err, timeout))
 }
 
 /// 把 `serde_json` 的错误压缩成“受控分类 + 行列号”。
@@ -516,12 +616,40 @@ struct ChatResponseMessage {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_url_from_env, OpenCodeConfig, OpenCodeError, DEFAULT_BASE_URL};
+    use super::{
+        base_url_from_env, build_ai_client, build_chat_request, OpenCodeConfig, OpenCodeError,
+        DEFAULT_BASE_URL, OPENCODE_TIMEOUT,
+    };
 
     const TEST_KEY: &str = "oc_sk_secret_for_test";
+    const SESSION_HEADER: &str = "x-opencode-session";
 
+    /// 构造一次“将要发出”的请求但不发送：测试直接检查真实 `reqwest::Request`，
+    /// 无需伪造官方 HTTPS 网络。
+    fn built_request(config: &OpenCodeConfig, user_prompt: &str) -> reqwest::Request {
+        let client = build_ai_client().expect("客户端创建成功");
+        build_chat_request(
+            &client,
+            config,
+            "你是新闻编辑",
+            user_prompt,
+            OPENCODE_TIMEOUT,
+        )
+        .expect("请求可构造")
+    }
+
+    fn session_header(request: &reqwest::Request) -> Option<&str> {
+        request
+            .headers()
+            .get(SESSION_HEADER)
+            .map(|value| value.to_str().expect("会话标识是可见 ASCII"))
+    }
+
+    /// 默认端点必须是官方 OpenCode Go 的 API 根：它自己的路径就以 `/v1` 结尾，
+    /// 只追加 `/chat/completions`。旧的后缀规则会把请求发到 Go 上不存在的路径。
     #[test]
-    fn uses_default_base_url() {
+    fn uses_default_opencode_go_base_url() {
+        assert_eq!(DEFAULT_BASE_URL, "https://opencode.ai/zen/go/v1");
         let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", None).expect("配置有效");
         assert!(
             config.endpoint().as_str().starts_with(DEFAULT_BASE_URL),
@@ -530,7 +658,195 @@ mod tests {
         );
         assert_eq!(
             config.endpoint().as_str(),
-            "https://opencode.ai/inference/openai/v1/chat/completions"
+            "https://opencode.ai/zen/go/v1/chat/completions"
+        );
+    }
+
+    /// 以 `/v1` 结尾的根地址只追加 `/chat/completions`；尾随斜杠不改变语义。
+    #[test]
+    fn v1_root_appends_only_chat_completions() {
+        for (base, expected) in [
+            (
+                "https://opencode.ai/zen/go/v1",
+                "https://opencode.ai/zen/go/v1/chat/completions",
+            ),
+            (
+                "https://opencode.ai/zen/go/v1/",
+                "https://opencode.ai/zen/go/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8080/proxy/v1/",
+                "http://127.0.0.1:8080/proxy/v1/chat/completions",
+            ),
+        ] {
+            let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", Some(base)).expect("配置有效");
+            assert_eq!(
+                config.endpoint().as_str(),
+                expected,
+                "根地址 {base:?} 的路径规则"
+            );
+        }
+    }
+
+    /// 非 `/v1` 结尾的根地址保留旧的 `/openai/v1/chat/completions` 拼接行为，
+    /// 这样已有的按量推理入口和自建网关仍可用。
+    #[test]
+    fn non_v1_root_keeps_legacy_chat_completions_path() {
+        for (base, expected) in [
+            (
+                "https://opencode.ai/inference",
+                "https://opencode.ai/inference/openai/v1/chat/completions",
+            ),
+            (
+                "https://opencode.ai/inference/",
+                "https://opencode.ai/inference/openai/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8080",
+                "http://127.0.0.1:8080/openai/v1/chat/completions",
+            ),
+            (
+                "http://127.0.0.1:8080/gateway/",
+                "http://127.0.0.1:8080/gateway/openai/v1/chat/completions",
+            ),
+            (
+                "https://opencode.ai/zen/go/v2",
+                "https://opencode.ai/zen/go/v2/openai/v1/chat/completions",
+            ),
+        ] {
+            let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", Some(base)).expect("配置有效");
+            assert_eq!(
+                config.endpoint().as_str(),
+                expected,
+                "根地址 {base:?} 的路径规则"
+            );
+        }
+    }
+
+    /// 发往官方 Go 端点的请求必须带非空会话标识，且两次请求的标识不同。
+    ///
+    /// 这里检查的是真实构造出的 `reqwest::Request`，不是孤立的 URL 谓词：
+    /// 路径、认证头与请求体也必须同时是对的，才算“会把标识发到正确的地方”。
+    #[test]
+    fn official_go_request_carries_fresh_session_identifier() {
+        let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", None).expect("配置有效");
+        let first = built_request(&config, r#"{"news":[]}"#);
+
+        assert_eq!(
+            first.url().as_str(),
+            "https://opencode.ai/zen/go/v1/chat/completions",
+            "官方 Go 端点的实际请求地址"
+        );
+        assert_eq!(
+            first
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().expect("认证头可见")),
+            Some(format!("Bearer {TEST_KEY}").as_str()),
+            "认证头必须与改动的端地址一并发给官方端点"
+        );
+        assert_eq!(
+            first
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .map(|value| value.as_bytes()),
+            Some(b"application/json".as_slice())
+        );
+
+        let first_session = session_header(&first).expect("官方 Go 端点必须携带会话标识");
+        assert!(
+            !first_session.is_empty(),
+            "会话标识不得为空：{first_session:?}"
+        );
+
+        // 第二次请求（另一次简报）必须用新的会话标识。
+        let second = built_request(&config, r#"{"news":[]}"#);
+        let second_session = session_header(&second).expect("官方 Go 端点必须携带会话标识");
+        assert_ne!(first_session, second_session, "每次简报都要新生成会话标识");
+    }
+
+    /// 会话标识是不透明的路由标识：不得由 Key、模型或提示词拼接而成，
+    /// 否则它会把凭据或新闻内容带到另一个请求头里。
+    #[test]
+    fn session_identifier_does_not_embed_secrets_or_news() {
+        let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", None).expect("配置有效");
+        let user_prompt = r#"{"news":[{"id":1,"title":"标题 0"}]}"#;
+        let request = built_request(&config, user_prompt);
+        let session = session_header(&request).expect("官方 Go 端点必须携带会话标识");
+
+        assert!(
+            !session.contains(TEST_KEY),
+            "会话标识不得包含 Key：{session}"
+        );
+        assert!(
+            !session.contains("kimi-k3"),
+            "会话标识不得包含模型 ID：{session}"
+        );
+        assert!(
+            !session.contains("标题 0"),
+            "会话标识不得包含新闻内容：{session}"
+        );
+
+        // 换一个 Key、换一份提示词，也不得让标识变成可预测的字面量。
+        let other = OpenCodeConfig::new("oc_sk_other_test_key", "kimi-k3", None).expect("配置有效");
+        let other_request = built_request(&other, "另一份提示词");
+        let other_session = session_header(&other_request).expect("官方 Go 端点必须携带会话标识");
+        assert!(!other_session.contains("oc_sk_other_test_key"));
+        assert!(!other_session.contains("另一份提示词"));
+    }
+
+    /// 会话标识只属于官方 Go 端点：相似主机、HTTP、非默认端口、其他路径、
+    /// 旧推理入口与自建网关都不得收到这个请求头。
+    #[test]
+    fn non_official_endpoints_omit_session_header() {
+        for base in [
+            // 相似主机：不能只靠子串或后缀匹配。
+            "https://opencode.ai.invalid/zen/go/v1",
+            "https://www.opencode.ai/zen/go/v1",
+            "https://opencode.ai.evil.example/zen/go/v1",
+            // 非 HTTPS。
+            "http://opencode.ai/zen/go/v1",
+            // 非默认端口。
+            "https://opencode.ai:8443/zen/go/v1",
+            // 其他路径。
+            "https://opencode.ai/zen/go/v2",
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/zen/go/v1/extra",
+            // 旧推理入口与自建网关。
+            "https://opencode.ai/inference",
+            "http://127.0.0.1:8080/v1",
+        ] {
+            let config = OpenCodeConfig::new(TEST_KEY, "kimi-k3", Some(base)).expect("配置有效");
+            let request = built_request(&config, r#"{"news":[]}"#);
+            assert!(
+                session_header(&request).is_none(),
+                "端点 {base:?} 不得携带 {SESSION_HEADER}"
+            );
+            // 认证头仍然只发给用户配置的端点，不受会话头规则影响。
+            assert!(
+                request
+                    .headers()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .is_some(),
+                "端点 {base:?} 仍应携带认证头"
+            );
+        }
+    }
+
+    /// 显式写出默认 HTTPS 端口（`:443`）在 URL 规范化后就是同一个官方端点，
+    /// 因此仍然算“精确匹配”，必须带会话标识。
+    #[test]
+    fn optional_explicit_default_port_still_matches_official_endpoint() {
+        let config = OpenCodeConfig::new(
+            TEST_KEY,
+            "kimi-k3",
+            Some("https://opencode.ai:443/zen/go/v1"),
+        )
+        .expect("配置有效");
+        let request = built_request(&config, r#"{"news":[]}"#);
+        assert!(
+            session_header(&request).is_some(),
+            "默认端口不影响官方端点判定"
         );
     }
 

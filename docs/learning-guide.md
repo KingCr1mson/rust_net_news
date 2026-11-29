@@ -89,7 +89,7 @@ rust_net_news/
 cargo run              # 文本输出（默认）
 cargo run -- --json    # JSON 输出，注意 -- 之后的参数才传给程序
 cargo run -- --help    # 查看帮助
-cargo run -- brief     # 生成当天的 AI 中文简报（需要 OPENCODE_* 配置）
+cargo run -- brief     # 生成当天的 AI 中文简报（需要 OPENCODE_* 配置，默认走 OpenCode Go）
 ```
 
 **注意**：`cargo run -- --json` 中间的 `--` 是给 cargo 的分隔符，意思是"后面的参数交给我们自己的程序"。
@@ -147,7 +147,7 @@ bash scripts/check-fast.sh      # 格式检查 + 静态检查 + 测试，提交�
   build_user_prompt()          ← 生成 JSON 提示词（只有允许外发的字段）
         │
         ▼
-  opencode::request_brief_with_timeout()   ← 唯一一次非流式请求（1200 token / 60 秒）
+  opencode::request_brief_with_timeout()   ← 唯一一次非流式请求（4096 token / 60 秒）
         │
         ▼
   BriefInput::parse_response() ← 校验结构、检查引用 ID 是否都存在
@@ -257,11 +257,46 @@ pub trait NewsSource: Send + Sync {
 - `OpenCodeConfig::new(...)` 返回 `Result`：所有配置问题（空 Key、空模型、非法 Base URL、
   Key 含换行等）都在这里变成 `OpenCodeError::Config`，由 `main` 转成退出码 2。
   这样做的原因：配置错误必须在任何网络请求之前暴露。
-- `request_brief_with_timeout(...)`：一次 `POST <base-url>/openai/v1/chat/completions`，
-  `Bearer` 认证、`max_tokens = 1200`、`stream = false`、总超时（覆盖读响应体）。
-  它不重试，因为重试意味着可能重复计费。
+- **默认端点**是官方 OpenCode Go 的 API 根 `https://opencode.ai/zen/go/v1`。请求地址的
+  拼接规则看 Base URL 是否停在版本段 `/v1`：
+  - 是（默认值、`.../v1/`）→ 只追加 `/chat/completions`；
+  - 否（旧入口 `https://opencode.ai/inference`、自建网关）→ 沿用旧的
+    `/openai/v1/chat/completions`，所以已有配置不用改。
+  判定只看**最后一个非空路径段**是否等于 `v1`（`v2`、`v1/extra` 都不算），实现是
+  `has_v1_final_segment(...)`。
+- **会话头 `x-opencode-session`**：官方 Go 端点要求带上会话标识。它只在请求地址
+  **精确匹配** `https://opencode.ai/zen/go/v1/chat/completions` 时附加（`is_official_go_endpoint`：
+  协议 + 主机 + 默认端口 + 路径四项全中），每次请求新生成（`new_session_id()`，用进程 ID、
+  时钟纳秒数和进程内自增计数拼出来）。它是**路由标识而不是认证凭证**，不能被当成密钥，
+  也不能携带 Key 或新闻内容，所以没有理由引入随机数库或 UUID 依赖。
+- `build_chat_request(...)`：只构造 `reqwest::Request`、不发送。拆出来的目的是让测试能检查
+  “真的要发出去的那个请求”（地址、认证头、会话头、请求体），而不需要伪造官方 HTTPS 网络，
+  也不需要为了测试在生产代码里加一个可改写官方主机名的入口。
+- `request_brief_with_timeout(...)`：一次 `POST`（默认 Go 端点是 `/zen/go/v1/chat/completions`，
+  旧前缀是 `/openai/v1/chat/completions`），`Bearer` 认证、`max_tokens = 4096`、
+  `stream = false`、总超时（覆盖读响应体）。它不重试，因为重试意味着可能重复计费。
 - 错误只用受控文案：不拼接 `reqwest`/`serde_json` 的 `Display`，避免把请求 URL
   或上游返回的非法字段值写进终端。
+
+**手动运行时的 Key 怎么给？** 不要写进命令参数（会进 shell 历史和进程列表），也不要写进文件。
+在 Bash 子 shell 里隐藏读取，只作为这一条命令的环境变量注入；`read` 被取消（Ctrl-C/Ctrl-D）
+时后面的命令不执行：
+
+```bash
+(
+  set +x
+  read -r -s -p 'OPENCODE_API_KEY: ' OPENCODE_API_KEY </dev/tty || exit 1
+  echo
+  OPENCODE_BASE_URL='https://opencode.ai/zen/go/v1' \
+  OPENCODE_MODEL='deepseek-v4.1-flash' \
+  OPENCODE_API_KEY="$OPENCODE_API_KEY" \
+    cargo run -- brief
+)
+```
+
+`OPENCODE_API_KEY="$OPENCODE_API_KEY"` 写在命令前面时，只是**那一条命令**的环境变量；
+外层的一对圆括号让这个变量连当前 shell 都不会污染。对比 `export OPENCODE_API_KEY=...`：
+那种写法会把 Key 留在 shell 的环境里，直到退出该 shell。
 
 ### 5.9 `brief.rs`：简报的领域规则
 
@@ -604,6 +639,10 @@ Mock::given(method("GET")).and(path("/feed"))
 3. **给 mock AI 加 429**：在 `tests/opencode.rs` 里把 `reports_non_2xx_without_retry`
    的状态码换成你自己的值，或在 `src/main.rs` 的 `brief_ai_429_falls_back_to_original_list`
    里改状态码，确认 `server.received_requests()` 仍然只有 **1** 条 —— 也就是"不自动重试"。
+4. **看会话头的边界**：运行 `cargo test --lib opencode::tests`，分别看
+   `official_go_request_carries_fresh_session_identifier`（官方端点带新标识）与
+   `non_official_endpoints_omit_session_header`（相似主机、HTTP、非默认端口、其他路径、
+   旧入口都不带）。这两个测试检查的是**构造出来的 `reqwest::Request`**，所以完全不联网。
 
 **注意**：不要把真实 `OPENCODE_API_KEY` 写进代码、测试或文档；测试只使用
 明确的虚构值（测试源码里写作 `oc_sk_` 加 `secret_for_test`），而且会断言它不会出现在输出里。

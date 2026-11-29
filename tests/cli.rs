@@ -163,3 +163,29 @@ fn brief_invalid_base_url_exits_two_before_network() {
         );
     }
 }
+
+/// `brief` 的帮助必须自证默认端点与显式旧入口的写法：用户不该去读源码才知道
+/// 请求会发到哪里，也不该在默认端点不适用时无处可查。
+#[test]
+fn brief_help_documents_default_and_legacy_endpoints() {
+    let output = isolated()
+        .args(["brief", "--help"])
+        .output()
+        .expect("启动成功");
+    assert!(output.status.success(), "brief --help 应返回 0");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "OPENCODE_API_KEY",
+        "OPENCODE_MODEL",
+        "https://opencode.ai/zen/go/v1",
+        "/chat/completions",
+        "https://opencode.ai/inference",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "brief 帮助应说明 {expected}：{stdout}"
+        );
+    }
+    // 帮助只描述配置，不得包含任何真实凭据形态的值。
+    assert!(!stdout.contains("Bearer"), "帮助不得包含认证头：{stdout}");
+}
